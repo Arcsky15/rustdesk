@@ -27,6 +27,7 @@ import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
+import '../../common/widgets/peer_backup_dialog.dart';
 
 const double _kTabWidth = 200;
 const double _kTabHeight = 42;
@@ -421,6 +422,7 @@ class _GeneralState extends State<_General> {
         if (!isWeb) hwcodec(),
         if (!isWeb) audio(context),
         if (!isWeb) record(context),
+        if (!isWeb && !bind.isIncomingOnly()) peerBackupCard(context),
         if (!isWeb) WaylandCard(),
         other(),
         if (!bind.isIncomingOnly()) keyboardShortcuts(),
@@ -779,6 +781,36 @@ class _GeneralState extends State<_General> {
           },
         )
       ]),
+    );
+  }
+
+  Widget peerBackupCard(BuildContext context) {
+    return _Card(
+      title: 'Backup & Restore',
+      children: [
+        Text(
+          translate('peer_backup_desc'),
+          style: TextStyle(
+            fontSize: 13,
+            color: Theme.of(context).hintColor,
+          ),
+        ).marginOnly(left: _kContentHMargin, right: _kContentHMargin, bottom: 10),
+        Row(
+          children: [
+            ElevatedButton.icon(
+              icon: const Icon(Icons.upload_file_rounded, size: 18),
+              label: Text(translate('Export Peers')),
+              onPressed: () => showExportPeersDialog(),
+            ),
+            const SizedBox(width: 12),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.download_rounded, size: 18),
+              label: Text(translate('Import Peers')),
+              onPressed: () => showImportPeersDialog(),
+            ),
+          ],
+        ).marginOnly(left: _kContentHMargin),
+      ],
     );
   }
 

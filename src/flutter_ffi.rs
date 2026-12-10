@@ -3064,6 +3064,27 @@ pub fn session_get_common(
     }
 }
 
+pub fn main_export_peer_backup(path: String, options_json: String) -> String {
+    crate::peer_backup::export_peer_backup_json(path, options_json)
+}
+
+pub fn main_inspect_peer_backup(path: String) -> String {
+    crate::peer_backup::inspect_peer_backup_json(path)
+}
+
+pub fn main_import_peer_backup(path: String, options_json: String) -> String {
+    let res = crate::peer_backup::import_peer_backup_json(path, options_json);
+    if serde_json::from_str::<serde_json::Value>(&res)
+        .ok()
+        .and_then(|v| v.get("ok").and_then(|ok| ok.as_bool()))
+        .unwrap_or(false)
+    {
+        main_load_recent_peers();
+        main_load_fav_peers();
+    }
+    res
+}
+
 #[cfg(target_os = "android")]
 pub mod server_side {
     use hbb_common::{config, log};

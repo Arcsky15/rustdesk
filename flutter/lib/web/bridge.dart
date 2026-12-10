@@ -2090,5 +2090,19 @@ class RustdeskImpl {
     throw UnimplementedError("mainDeployDevice");
   }
 
+  Future<String> mainExportPeerBackup(
+      {required String path, required String optionsJson, dynamic hint}) {
+    throw UnimplementedError("mainExportPeerBackup");
+  }
+
+  Future<String> mainInspectPeerBackup({required String path, dynamic hint}) {
+    throw UnimplementedError("mainInspectPeerBackup");
+  }
+
+  Future<String> mainImportPeerBackup(
+      {required String path, required String optionsJson, dynamic hint}) {
+    throw UnimplementedError("mainImportPeerBackup");
+  }
+
   void dispose() {}
 }

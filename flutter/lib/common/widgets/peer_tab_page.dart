@@ -7,6 +7,7 @@ import 'package:flutter_hbb/common/widgets/dialog.dart';
 import 'package:flutter_hbb/common/widgets/my_group.dart';
 import 'package:flutter_hbb/common/widgets/peers_view.dart';
 import 'package:flutter_hbb/common/widgets/peer_card.dart';
+import 'package:flutter_hbb/common/widgets/peer_backup_dialog.dart';
 import 'package:flutter_hbb/consts.dart';
 import 'package:flutter_hbb/desktop/widgets/popup_menu.dart';
 import 'package:flutter_hbb/desktop/widgets/material_mod_popup_menu.dart'
@@ -590,6 +591,12 @@ class _PeerTabPageState extends State<PeerTabPage>
         child: PeerSortDropdown(),
       ),
       Offstage(
+        offstage: isWeb ||
+            (model.currentTab != PeerTabIndex.recent.index &&
+                model.currentTab != PeerTabIndex.fav.index),
+        child: const PeerBackupDropdown(),
+      ),
+      Offstage(
         offstage: !_showWebConsole(model),
         child: _openWebConsole(),
       ),
@@ -657,6 +664,10 @@ class _PeerTabPageState extends State<PeerTabPage>
     final List<Widget> dynamicActions = [
       if (model.currentTabCachedPeers.isNotEmpty) _createMultiSelection(),
       if (model.currentTab != PeerTabIndex.recent.index) PeerSortDropdown(),
+      if (!isWeb &&
+          (model.currentTab == PeerTabIndex.recent.index ||
+              model.currentTab == PeerTabIndex.fav.index))
+        const PeerBackupDropdown(),
       if (_showWebConsole(model)) _openWebConsole(),
       if (model.currentTab == PeerTabIndex.ab.index) _toggleTags()
     ];
@@ -1053,6 +1064,71 @@ Widget _hoverAction(
               child: Container(padding: padding, child: child))),
     ),
   );
+}
+
+class PeerBackupDropdown extends StatelessWidget {
+  const PeerBackupDropdown({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final textColor = Theme.of(context).textTheme.titleLarge?.color;
+    final style = TextStyle(
+        color: textColor,
+        fontSize: MenuConfig.fontSize,
+        fontWeight: FontWeight.normal);
+    var menuPos = RelativeRect.fromLTRB(0, 0, 0, 0);
+    return _hoverAction(
+      context: context,
+      toolTip: translate('Export / Import Peers'),
+      child: Icon(
+        Icons.import_export_rounded,
+        size: 18,
+        color: textColor,
+      ),
+      onTapDown: (details) {
+        final x = details.globalPosition.dx;
+        final y = details.globalPosition.dy;
+        menuPos = RelativeRect.fromLTRB(x, y, x, y);
+      },
+      onTap: () => showMenu<String>(
+        context: context,
+        position: menuPos,
+        elevation: 8,
+        items: [
+          PopupMenuItem<String>(
+            value: 'export',
+            height: 36,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.upload_file_rounded, size: 18, color: textColor),
+                const SizedBox(width: 8),
+                Text(translate('Export Peers'), style: style),
+              ],
+            ),
+          ),
+          PopupMenuItem<String>(
+            value: 'import',
+            height: 36,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.download_rounded, size: 18, color: textColor),
+                const SizedBox(width: 8),
+                Text(translate('Import Peers'), style: style),
+              ],
+            ),
+          ),
+        ],
+      ).then((selected) {
+        if (selected == 'export') {
+          showExportPeersDialog();
+        } else if (selected == 'import') {
+          showImportPeersDialog();
+        }
+      }),
+    );
+  }
 }
 
 class PullDownMenuEntryImpl extends StatelessWidget
