@@ -19,6 +19,13 @@ on:
         description: "Build Windows ARM64 (.exe & .msi)"
         type: boolean
         default: false
+      macos_runner:
+        description: "GitHub macOS arm64 runner label (macos-15 has better availability than macos-26)"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+        default: macos-15
       create_release:
         description: "Also publish artifacts to a GitHub Release"
         type: boolean
@@ -61,6 +68,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           IN_MACOS_ARM64: ${{ inputs.macos_arm64 }}
           IN_MACOS_X64: ${{ inputs.macos_x64 }}
+          IN_MACOS_RUNNER: ${{ inputs.macos_runner }}
           IN_WIN_X64: ${{ inputs.windows_x64 }}
           IN_WIN_ARM64: ${{ inputs.windows_arm64 }}
         run: |
@@ -73,11 +81,14 @@ jobs:
           win_x64 = is_tag or os.environ.get("IN_WIN_X64") == "true"
           win_arm64 = is_tag or os.environ.get("IN_WIN_ARM64") == "true"
 
+          macos_runner = os.environ.get("IN_MACOS_RUNNER") or "macos-15"
+          macos_intel_runner = "macos-15-intel" if macos_runner == "macos-15" else "macos-26-intel"
+
           macos_jobs = []
           if macos_arm64:
               macos_jobs.append({
                   "target": "aarch64-apple-darwin",
-                  "os": "macos-26",
+                  "os": macos_runner,
                   "extra-build-args": "--screencapturekit",
                   "extra-cargo-features": ",screencapturekit",
                   "arch": "aarch64",
@@ -86,7 +97,7 @@ jobs:
           if macos_x64:
               macos_jobs.append({
                   "target": "x86_64-apple-darwin",
-                  "os": "macos-26-intel",
+                  "os": macos_intel_runner,
                   "extra-build-args": "",
                   "extra-cargo-features": "",
                   "arch": "x86_64",
