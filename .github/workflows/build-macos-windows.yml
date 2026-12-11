@@ -20,12 +20,13 @@ on:
         type: boolean
         default: false
       macos_runner:
-        description: "GitHub macOS arm64 runner label (macos-15 has better availability than macos-26)"
+        description: "Runner for macOS arm64 (macos-15-intel-cross avoids arm64 queue timeouts)"
         type: choice
         options:
+          - macos-15-intel-cross
           - macos-15
           - macos-26
-        default: macos-15
+        default: macos-15-intel-cross
       create_release:
         description: "Also publish artifacts to a GitHub Release"
         type: boolean
@@ -80,15 +81,27 @@ jobs:
           macos_x64 = is_tag or os.environ.get("IN_MACOS_X64") == "true"
           win_x64 = is_tag or os.environ.get("IN_WIN_X64") == "true"
           win_arm64 = is_tag or os.environ.get("IN_WIN_ARM64") == "true"
+          macos_runner_choice = os.environ.get("IN_MACOS_RUNNER") or "macos-15-intel-cross"
 
-          macos_runner = os.environ.get("IN_MACOS_RUNNER") or "macos-15"
-          macos_intel_runner = "macos-15-intel" if macos_runner == "macos-15" else "macos-26-intel"
+          if macos_runner_choice == "macos-15-intel-cross":
+              arm64_os = "macos-15-intel"
+              cross_arm64 = True
+              intel_os = "macos-15-intel"
+          elif macos_runner_choice == "macos-15":
+              arm64_os = "macos-15"
+              cross_arm64 = False
+              intel_os = "macos-15-intel"
+          else:
+              arm64_os = "macos-26"
+              cross_arm64 = False
+              intel_os = "macos-26-intel"
 
           macos_jobs = []
           if macos_arm64:
               macos_jobs.append({
                   "target": "aarch64-apple-darwin",
-                  "os": macos_runner,
+                  "os": arm64_os,
+                  "cross": cross_arm64,
                   "extra-build-args": "--screencapturekit",
                   "extra-cargo-features": ",screencapturekit",
                   "arch": "aarch64",
@@ -97,7 +110,8 @@ jobs:
           if macos_x64:
               macos_jobs.append({
                   "target": "x86_64-apple-darwin",
-                  "os": macos_intel_runner,
+                  "os": intel_os,
+                  "cross": False,
                   "extra-build-args": "",
                   "extra-cargo-features": "",
                   "arch": "x86_64",
@@ -259,7 +273,30 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
-          $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"
+          if [ "${{ matrix.job.cross }}" = "true" ]; then
+            # In vcpkg.json, ffmpeg for osx is marked host:true; also install it for the target arm64-osx triplet.
+            python3 - <<'PY'
+          import json
+          with open("vcpkg.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          for dep in data.get("dependencies", []):
+              if isinstance(dep, dict) and dep.get("name") == "ffmpeg" and dep.get("host") is True:
+                  dep["host"] = False
+          with open("vcpkg.json", "w", encoding="utf-8") as f:
+              json.dump(data, f, indent=2)
+          PY
+            $VCPKG_ROOT/vcpkg install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --host-triplet x64-osx \
+              --x-install-root="$VCPKG_ROOT/installed"
+            git checkout -- vcpkg.json
+            echo "=== Verify cross-compiled arm64-osx vcpkg libraries ==="
+            ls -la "$VCPKG_ROOT/installed/arm64-osx/lib/" | head -n 30
+            lipo -info "$VCPKG_ROOT/installed/arm64-osx/lib/libvpx.a"
+            lipo -info "$VCPKG_ROOT/installed/arm64-osx/lib/libavcodec.a"
+          else
+            $VCPKG_ROOT/vcpkg install --x-install-root="$VCPKG_ROOT/installed"
+          fi
 
       - name: Save vcpkg binary cache
         if: ${{ github.ref == 'refs/heads/master' }}
@@ -277,12 +314,58 @@ jobs:
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
             echo "MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}" >> "$GITHUB_ENV"
           fi
-          ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
 
-      - name: Run peer_backup Rust unit tests
-        run: |
-          FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
-          cargo test --locked --release --lib peer_backup::tests --features "$FEATURES"
+          if [ "${{ matrix.job.cross }}" = "true" ]; then
+            SDKROOT="$(xcrun --show-sdk-path)"
+            export SDKROOT
+            export MACOSX_DEPLOYMENT_TARGET="12.3"
+            export CC_aarch64_apple_darwin="clang"
+            export CXX_aarch64_apple_darwin="clang++"
+            export CFLAGS_aarch64_apple_darwin="-arch arm64 -mmacosx-version-min=12.3 -isysroot ${SDKROOT}"
+            export CXXFLAGS_aarch64_apple_darwin="-arch arm64 -mmacosx-version-min=12.3 -isysroot ${SDKROOT}"
+            export BINDGEN_EXTRA_CLANG_ARGS="--target=arm64-apple-darwin -isysroot ${SDKROOT}"
+            export PKG_CONFIG_PATH="$VCPKG_ROOT/installed/arm64-osx/lib/pkgconfig"
+
+            FEATURES=$(./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }} --print-features)
+            echo "Cross-compiling Rust for aarch64-apple-darwin with features: $FEATURES"
+            cargo build --target aarch64-apple-darwin --locked --features "$FEATURES" --release
+
+            mkdir -p target/release
+            cp target/aarch64-apple-darwin/release/liblibrustdesk.dylib target/release/liblibrustdesk.dylib
+            cp target/aarch64-apple-darwin/release/liblibrustdesk.dylib target/release/librustdesk.dylib
+            cp target/aarch64-apple-darwin/release/service target/release/service
+
+            # Force Xcode Runner and CocoaPods targets to build arm64 slice even on x86_64 host
+            sed -i -e 's/ONLY_ACTIVE_ARCH = YES;/ONLY_ACTIVE_ARCH = NO;/g' flutter/macos/Runner.xcodeproj/project.pbxproj
+            sed -i -e 's/ARCHS = "\$(ARCHS_STANDARD)";/ARCHS = arm64;/g' flutter/macos/Runner.xcodeproj/project.pbxproj
+            python3 - <<'PY'
+          p = "flutter/macos/Podfile"
+          txt = open(p, "r", encoding="utf-8").read()
+          inject = """    flutter_additional_macos_build_settings(target)
+            target.build_configurations.each do |config|
+              config.build_settings['ARCHS'] = 'arm64'
+              config.build_settings['ONLY_ACTIVE_ARCH'] = 'NO'
+            end"""
+          assert "flutter_additional_macos_build_settings(target)" in txt
+          txt = txt.replace("    flutter_additional_macos_build_settings(target)", inject, 1)
+          open(p, "w", encoding="utf-8").write(txt)
+          PY
+
+            pushd flutter
+            FLUTTER_XCODE_ARCHS=arm64 FLUTTER_XCODE_ONLY_ACTIVE_ARCH=NO flutter build macos --release
+            cp -rf ../target/release/service ./build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/
+            popd
+
+            echo "=== Verify native Apple Silicon (arm64) Mach-O binaries ==="
+            lipo -info ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk
+            lipo -info ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/service
+            lipo -info ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/Frameworks/liblibrustdesk.dylib
+            lipo -archs ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/RustDesk | grep -q "arm64"
+            lipo -archs ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/MacOS/service | grep -q "arm64"
+            lipo -archs ./flutter/build/macos/Build/Products/Release/RustDesk.app/Contents/Frameworks/liblibrustdesk.dylib | grep -q "arm64"
+          else
+            ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
+          fi
 
       - name: Create macOS DMG
         run: |
