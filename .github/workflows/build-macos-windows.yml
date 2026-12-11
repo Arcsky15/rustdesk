@@ -378,10 +378,13 @@ jobs:
 
       - name: Ad-hoc sign macOS app bundle
         run: |
-          bash ./.github/scripts/sign-macos-app.sh \
-            ./flutter/build/macos/Build/Products/Release/RustDesk.app \
-            - \
-            ./flutter/macos/Runner/Release.entitlements
+          # Ad-hoc sign without --options runtime (Hardened Runtime enables Library Validation,
+          # which rejects ad-hoc frameworks with "different Team IDs").
+          xattr -cr ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          codesign --force --deep --sign - \
+            --entitlements ./flutter/macos/Runner/Release.entitlements \
+            ./flutter/build/macos/Build/Products/Release/RustDesk.app
+          codesign --verify --deep --strict --verbose=2 ./flutter/build/macos/Build/Products/Release/RustDesk.app
 
       - name: Create macOS DMG
         run: |
