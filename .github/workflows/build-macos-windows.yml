@@ -376,6 +376,13 @@ jobs:
             ./build.py --flutter --hwcodec --unix-file-copy-paste ${{ matrix.job.extra-build-args }}
           fi
 
+      - name: Ad-hoc sign macOS app bundle
+        run: |
+          bash ./.github/scripts/sign-macos-app.sh \
+            ./flutter/build/macos/Build/Products/Release/RustDesk.app \
+            - \
+            ./flutter/macos/Runner/Release.entitlements
+
       - name: Create macOS DMG
         run: |
           CREATE_DMG="$(command -v create-dmg)"
