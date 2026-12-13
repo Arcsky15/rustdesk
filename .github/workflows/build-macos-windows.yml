@@ -441,6 +441,20 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Ensure unzip is available for flutter-action
+        shell: pwsh
+        run: |
+          $gitUsrBin = "C:\Program Files\Git\usr\bin"
+          if (Test-Path "$gitUsrBin\unzip.exe") {
+            Add-Content -Path $env:GITHUB_PATH -Value $gitUsrBin
+          } elseif (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue) -and (Test-Path "$gitUsrBin\unzip.exe")) {
+            $env:Path = "$gitUsrBin;$env:Path"
+          }
+          unzip -v | Select-Object -First 2
+
       - name: Install flutter
         id: flutter
         uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
