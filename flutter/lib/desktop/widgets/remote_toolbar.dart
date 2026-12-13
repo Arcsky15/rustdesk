@@ -332,6 +332,8 @@ class _ToolbarTheme {
 
   static const Color redColor = Colors.redAccent;
   static const Color hoverRedColor = Colors.red;
+  static const Color orangeColor = Colors.deepOrangeAccent;
+  static const Color hoverOrangeColor = Colors.deepOrange;
   // kMinInteractiveDimension
   static const double height = 20.0;
   static const double dividerHeight = 12.0;
@@ -844,6 +846,9 @@ class _RemoteToolbarState extends State<RemoteToolbar> {
         state: widget.state,
         setFullscreen: _setFullscreen,
       ));
+    }
+    if (widget.ffi.connType == ConnType.defaultConn) {
+      toolbarItems.add(_ScreenOffMenu(id: widget.id, ffi: widget.ffi));
     }
     // Do not show keyboard for camera connection type.
     if (widget.ffi.connType == ConnType.defaultConn &&
@@ -1732,6 +1737,7 @@ class _DisplayMenu extends StatefulWidget {
 
 class _DisplayMenuState extends State<_DisplayMenu> {
   final RxInt _customPercent = 100.obs;
+  final RxBool _autoScreenOff = false.obs;
   late final ScreenAdjustor _screenAdjustor = ScreenAdjustor(
     id: widget.id,
     ffi: widget.ffi,
@@ -1748,13 +1754,18 @@ class _DisplayMenuState extends State<_DisplayMenu> {
   @override
   void initState() {
     super.initState();
-    // Initialize custom percent from stored option once
+    // Initialize custom percent and auto screen-off from stored peer options once
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       try {
         final v = await getSessionCustomScalePercent(widget.ffi.sessionId);
         if (_customPercent.value != v) {
           _customPercent.value = v;
         }
+      } catch (_) {}
+      try {
+        final autoOff = await bind.sessionGetOption(
+            sessionId: widget.ffi.sessionId, arg: kOptionAutoScreenOff);
+        _autoScreenOff.value = autoOff == 'Y';
       } catch (_) {}
     });
   }
@@ -1812,6 +1823,22 @@ class _DisplayMenuState extends State<_DisplayMenu> {
                         ffi: ffi))
                     .toList()),
           ]);
+        }
+        if (privacyModeList.isNotEmpty) {
+          menuChildren.add(Obx(() => CkbMenuButton(
+                value: _autoScreenOff.value,
+                onChanged: (value) async {
+                  if (value == null) return;
+                  _autoScreenOff.value = value;
+                  await bind.sessionPeerOption(
+                    sessionId: ffi.sessionId,
+                    name: kOptionAutoScreenOff,
+                    value: value ? 'Y' : '',
+                  );
+                },
+                child: Text(translate('Turn screen off on connect')),
+                ffi: ffi,
+              )));
         }
       }
       return menuChildren;
@@ -2974,6 +3001,124 @@ class _VoiceCallMenu extends StatelessWidget {
       color: _ToolbarTheme.redColor,
       hoverColor: _ToolbarTheme.hoverRedColor,
     );
+  }
+}
+
+class _ScreenOffMenu extends StatelessWidget {
+  final String id;
+  final FFI ffi;
+  const _ScreenOffMenu({Key? key, required this.id, required this.ffi})
+      : super(key: key);
+
+  String _preferredScreenOffImplKey(PeerInfo pi) {
+    final impls =
+        pi.platformAdditions[kPlatformAdditionsSupportedPrivacyModeImpl]
+            as List<dynamic>?;
+    if (impls != null && impls.isNotEmpty) {
+      for (final item in impls) {
+        if (item is List &&
+            item.isNotEmpty &&
+            item[0] == kPrivacyModeImplScreenOff) {
+          return kPrivacyModeImplScreenOff;
+        }
+      }
+      final first = impls.first;
+      if (first is List && first.isNotEmpty && first[0] is String) {
+        return first[0] as String;
+      }
+    }
+    return '';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ffiModel = Provider.of<FfiModel>(context);
+    final pi = ffiModel.pi;
+    return Obx(() {
+      final privacyModeState = PrivacyModeState.find(id);
+      final isActive = privacyModeState.isNotEmpty;
+      final hasPrivacyPermission =
+          ffiModel.permissions['privacy_mode'] != false;
+      final supported = pi.features.privacyMode || isActive;
+      final visible = ffi.connType == ConnType.defaultConn &&
+          supported &&
+          (ffiModel.keyboard || isActive) &&
+          (hasPrivacyPermission || isActive);
+      if (!visible) return const Offstage();
+
+      final enabled = !ffiModel.viewOnly && (hasPrivacyPermission || isActive);
+      return _IconMenuButton(
+        icon: const Center(
+          child: Icon(
+            Icons.desktop_access_disabled,
+            color: Colors.white,
+            size: 18,
+          ),
+        ),
+        tooltip: isActive ? 'Turn screen on' : 'Turn screen off',
+        color: isActive ? _ToolbarTheme.orangeColor : _ToolbarTheme.blueColor,
+        hoverColor: isActive
+            ? _ToolbarTheme.hoverOrangeColor
+            : _ToolbarTheme.hoverBlueColor,
+        onPressed: enabled
+            ? () {
+                final sessionId = ffi.sessionId;
+                final impls = pi.platformAdditions[
+                        kPlatformAdditionsSupportedPrivacyModeImpl]
+                    as List<dynamic>?;
+                if (isActive) {
+                  togglePrivacyModeTime = DateTime.now();
+                  if (impls == null) {
+                    bind.sessionToggleOption(
+                        sessionId: sessionId, value: 'privacy-mode');
+                  } else {
+                    bind.sessionTogglePrivacyMode(
+                        sessionId: sessionId,
+                        implKey: privacyModeState.value,
+                        on: false);
+                  }
+                  return;
+                }
+
+                final targetImpl = _preferredScreenOffImplKey(pi);
+                if (impls == null || targetImpl.isEmpty) {
+                  if (!allowDisplaySwitchInPrivacyMode(pi, kPrivacyModeImplMag) &&
+                      (pi.currentDisplay != 0 ||
+                          bind.sessionIsMultiUiSession(sessionId: sessionId))) {
+                    msgBox(
+                        sessionId,
+                        'custom-nook-nocancel-hasclose',
+                        'info',
+                        'Please switch to Display 1 first',
+                        '',
+                        ffi.dialogManager);
+                    return;
+                  }
+                  togglePrivacyModeTime = DateTime.now();
+                  bind.sessionToggleOption(
+                      sessionId: sessionId, value: 'privacy-mode');
+                  return;
+                }
+
+                if (!allowDisplaySwitchInPrivacyMode(pi, targetImpl) &&
+                    (pi.currentDisplay != 0 ||
+                        bind.sessionIsMultiUiSession(sessionId: sessionId))) {
+                  msgBox(
+                      sessionId,
+                      'custom-nook-nocancel-hasclose',
+                      'info',
+                      'Please switch to Display 1 first',
+                      '',
+                      ffi.dialogManager);
+                  return;
+                }
+                togglePrivacyModeTime = DateTime.now();
+                bind.sessionTogglePrivacyMode(
+                    sessionId: sessionId, implKey: targetImpl, on: true);
+              }
+            : null,
+      );
+    });
   }
 }
 

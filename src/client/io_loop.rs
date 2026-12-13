@@ -113,6 +113,8 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    support_privacy_mode: bool,
+    supported_privacy_mode_impls: Vec<String>,
 }
 
 impl ParsedPeerInfo {
@@ -1525,10 +1527,36 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         }
         let lc = self.handler.lc.read().unwrap();
+        let auto_screen_off = lc.get_option("auto-screen-off") == "Y";
+        let resume_privacy = lc.get_toggle_option("privacy-mode");
         if lc.version >= hbb_common::get_version_number("1.2.4")
-            && lc.get_toggle_option("privacy-mode")
+            && (auto_screen_off || resume_privacy)
         {
-            let impl_key = lc.get_option("privacy-mode-impl-key");
+            if auto_screen_off && !self.peer_info.support_privacy_mode {
+                return;
+            }
+            let impl_key = if auto_screen_off {
+                if self
+                    .peer_info
+                    .supported_privacy_mode_impls
+                    .iter()
+                    .any(|k| k == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_SCREEN_OFF)
+                {
+                    crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_SCREEN_OFF.to_string()
+                } else {
+                    self.peer_info
+                        .supported_privacy_mode_impls
+                        .iter()
+                        .find(|k| {
+                            k.as_str() != crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+                                || self.peer_info.is_support_virtual_display()
+                        })
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            } else {
+                lc.get_option("privacy-mode-impl-key")
+            };
             if impl_key == crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
                 && !self.peer_info.is_support_virtual_display()
             {
@@ -2617,9 +2645,13 @@ impl<T: InvokeUiSession> Remote<T> {
         self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
 
-        // Check features field for terminal support
+        // Check features field for terminal and privacy mode support
+        self.peer_info.support_terminal = false;
+        self.peer_info.support_privacy_mode = false;
+        self.peer_info.supported_privacy_mode_impls.clear();
         if let Some(features) = pi.features.as_ref() {
             self.peer_info.support_terminal = features.terminal;
+            self.peer_info.support_privacy_mode = features.privacy_mode;
         }
 
         if let Ok(platform_additions) =
@@ -2641,6 +2673,20 @@ impl<T: InvokeUiSession> Remote<T> {
                 .map(|v| v.as_bool())
                 .flatten()
                 .unwrap_or(false);
+            self.peer_info.supported_privacy_mode_impls = platform_additions
+                .get("supported_privacy_mode_impl")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            item.as_array()
+                                .and_then(|pair| pair.first())
+                                .and_then(|s| s.as_str())
+                                .map(|s| s.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
         }
     }
 
@@ -2758,8 +2804,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOnSucceeded => {
-                self.handler
-                    .msgbox("custom-nocancel", "Privacy mode", "Enter privacy mode", "");
+                if impl_key != crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_SCREEN_OFF {
+                    self.handler.msgbox(
+                        "custom-nocancel",
+                        "Privacy mode",
+                        "Enter privacy mode",
+                        "",
+                    );
+                }
                 self.update_privacy_mode(impl_key, true);
             }
             back_notification::PrivacyModeState::PrvOnFailedDenied => {
@@ -2782,8 +2834,14 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOffSucceeded => {
-                self.handler
-                    .msgbox("custom-nocancel", "Privacy mode", "Exit privacy mode", "");
+                if impl_key != crate::privacy_mode::PRIVACY_MODE_IMPL_WIN_SCREEN_OFF {
+                    self.handler.msgbox(
+                        "custom-nocancel",
+                        "Privacy mode",
+                        "Exit privacy mode",
+                        "",
+                    );
+                }
                 self.update_privacy_mode(impl_key, false);
             }
             back_notification::PrivacyModeState::PrvOffByPeer => {

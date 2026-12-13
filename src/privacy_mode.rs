@@ -21,6 +21,8 @@ mod win_input;
 #[cfg(windows)]
 pub mod win_mag;
 #[cfg(windows)]
+pub mod win_screen_off;
+#[cfg(windows)]
 pub mod win_topmost_window;
 
 #[cfg(target_os = "macos")]
@@ -40,6 +42,7 @@ pub const NO_PHYSICAL_DISPLAYS: &'static str = "no_need_privacy_mode_no_physical
 pub const PRIVACY_MODE_IMPL_WIN_MAG: &str = "privacy_mode_impl_mag";
 pub const PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE: &str =
     "privacy_mode_impl_exclude_from_capture";
+pub const PRIVACY_MODE_IMPL_WIN_SCREEN_OFF: &str = "privacy_mode_impl_screen_off";
 pub const PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY: &str = "privacy_mode_impl_virtual_display";
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -105,7 +108,9 @@ lazy_static::lazy_static! {
     pub static ref DEFAULT_PRIVACY_MODE_IMPL: String = {
         #[cfg(windows)]
         {
-            if win_exclude_from_capture::is_supported() {
+            if win_screen_off::is_supported() {
+                PRIVACY_MODE_IMPL_WIN_SCREEN_OFF
+            } else if win_exclude_from_capture::is_supported() {
                 PRIVACY_MODE_IMPL_WIN_EXCLUDE_FROM_CAPTURE
             } else {
                 if display_service::is_privacy_mode_mag_supported() {
@@ -161,6 +166,11 @@ lazy_static::lazy_static! {
         let mut map: HashMap<&'static str, PrivacyModeCreator> = HashMap::new();
         #[cfg(windows)]
         {
+            if win_screen_off::is_supported() {
+                map.insert(win_screen_off::PRIVACY_MODE_IMPL, |impl_key: &str| {
+                    Box::new(win_screen_off::PrivacyModeImpl::new(impl_key))
+                });
+            }
             if win_exclude_from_capture::is_supported() {
                 map.insert(win_exclude_from_capture::PRIVACY_MODE_IMPL, |impl_key: &str| {
                     Box::new(win_exclude_from_capture::PrivacyModeImpl::new(impl_key))
@@ -261,8 +271,9 @@ pub async fn turn_on_privacy(
     #[cfg(windows)] prepared_display: Option<u32>,
 ) -> Option<ResultType<bool>> {
     #[cfg(windows)]
-    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
-        && crate::virtual_display_manager::is_amyuni_idd()
+    if get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_SCREEN_OFF
+        || (get_supported_impl(impl_key) == PRIVACY_MODE_IMPL_WIN_VIRTUAL_DISPLAY
+            && crate::virtual_display_manager::is_amyuni_idd())
     {
         return turn_on_privacy_async(impl_key.to_string(), conn_id, prepared_display).await;
     }
@@ -440,6 +451,13 @@ pub fn get_supported_privacy_mode_impl() -> Vec<(&'static str, &'static str)> {
     #[cfg(target_os = "windows")]
     {
         let mut vec_impls = Vec::new();
+
+        if win_screen_off::is_supported() {
+            vec_impls.push((
+                PRIVACY_MODE_IMPL_WIN_SCREEN_OFF,
+                "privacy_mode_impl_screen_off_tip",
+            ));
+        }
 
         if win_exclude_from_capture::is_supported() {
             vec_impls.push((

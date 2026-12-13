@@ -75,7 +75,8 @@ Widget waylandKeyboardScopeChip(BuildContext context, String text) {
 
 bool _isWindowsMode1PrivacyImpl(String privacyModeImpl) {
   return privacyModeImpl == kPrivacyModeImplMag ||
-      privacyModeImpl == kPrivacyModeImplExcludeFromCapture;
+      privacyModeImpl == kPrivacyModeImplExcludeFromCapture ||
+      privacyModeImpl == kPrivacyModeImplScreenOff;
 }
 
 // macOS privacy mode blacks out all online displays. Windows Mode 1 also

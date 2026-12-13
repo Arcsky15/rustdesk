@@ -33,6 +33,7 @@ const String kPlatformAdditionsSupportedPrivacyModeImpl =
 const String kPrivacyModeImplMag = 'privacy_mode_impl_mag';
 const String kPrivacyModeImplExcludeFromCapture =
     'privacy_mode_impl_exclude_from_capture';
+const String kPrivacyModeImplScreenOff = 'privacy_mode_impl_screen_off';
 
 const String kPeerPlatformWindows = "Windows";
 const String kPeerPlatformLinux = "Linux";
@@ -152,6 +153,7 @@ const String kOptionEnableFileCopyPaste = "enable-file-copy-paste";
 const String kOptionDisableClipboard = "disable_clipboard";
 const String kOptionLockAfterSessionEnd = "lock_after_session_end";
 const String kOptionPrivacyMode = "privacy_mode";
+const String kOptionAutoScreenOff = "auto-screen-off";
 const String kOptionTouchMode = "touch-mode";
 const String kOptionI444 = "i444";
 const String kOptionSwapLeftRightMouse = "swap-left-right-mouse";
