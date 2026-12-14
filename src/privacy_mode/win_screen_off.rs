@@ -196,6 +196,7 @@ pub(super) fn is_supported() -> bool {
 pub struct PrivacyModeImpl {
     impl_key: String,
     conn_id: i32,
+    topmost_broker: Option<super::win_topmost_window::PrivacyModeImpl>,
     overlay: Option<OverlayHandle>,
     saved_cursors: Option<SavedSystemCursors>,
     saved_brightness: Option<SavedBrightnessState>,
@@ -208,6 +209,7 @@ impl PrivacyModeImpl {
         Self {
             impl_key: impl_key.to_owned(),
             conn_id: INVALID_PRIVACY_MODE_CONN_ID,
+            topmost_broker: None,
             overlay: None,
             saved_cursors: None,
             saved_brightness: None,
@@ -241,6 +243,7 @@ impl PrivacyModeImpl {
 impl Drop for PrivacyModeImpl {
     fn drop(&mut self) {
         if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID
+            || self.topmost_broker.is_some()
             || self.overlay.is_some()
             || self.saved_cursors.is_some()
             || self.saved_brightness.is_some()
@@ -275,31 +278,67 @@ impl PrivacyMode for PrivacyModeImpl {
             bail!("Screen off mode requires Windows 10 2004 (build 19041) or later");
         }
 
-        // Step 1: Create and verify the pure-black capture-excluded overlay BEFORE touching
-        // cursors, backlight, or input hooks. If WDA_EXCLUDEFROMCAPTURE fails, abort cleanly.
-        // The overlay GUI thread also enables MagShowSystemCursor(FALSE) while alive.
-        let overlay = start_overlay_window()?;
-        self.overlay = Some(overlay);
+        // Step 1: Primary ZBID_UIACCESS blackout curtain (via RuntimeBroker_rustdesk.exe +
+        // WindowInjection.dll) so Windows 10/11 Taskbar, Start Menu, Search, Action Center,
+        // and Alt+Tab are 100% covered while staying excluded from remote capture.
+        let mut broker = super::win_topmost_window::PrivacyModeImpl::new(&self.impl_key);
+        match broker.turn_on_privacy(conn_id) {
+            Ok(true) => {
+                self.topmost_broker = Some(broker);
+                self.input_hooked = true;
+                log::info!("Screen off: ZBID_UIACCESS topmost curtain active");
+            }
+            Ok(false) => {
+                log::warn!(
+                    "Screen off: WindowInjection.dll not found, falling back to in-process overlay"
+                );
+            }
+            Err(e) => {
+                log::warn!(
+                    "Screen off: ZBID_UIACCESS broker failed ({}), falling back to in-process overlay",
+                    e
+                );
+            }
+        }
 
-        // Step 2: Blank Windows system cursors on the physical screen while keeping the remote
+        // Step 2: Start in-process WDA_EXCLUDEFROMCAPTURE overlay (backup blackout for monitor
+        // hotplug / portable fallback, and hosts MagShowSystemCursor(FALSE) on its GUI thread).
+        match start_overlay_window() {
+            Ok(overlay) => {
+                self.overlay = Some(overlay);
+            }
+            Err(e) => {
+                if self.topmost_broker.is_none() {
+                    return Err(e);
+                }
+                log::warn!(
+                    "Screen off: backup overlay failed (ZBID broker active): {}",
+                    e
+                );
+            }
+        }
+
+        // Step 3: Blank Windows system cursors on the physical screen while keeping the remote
         // controller's cursor visible (get_cursor() skips blanked cursors).
         let saved_cursors = blank_system_cursors();
         self.saved_cursors = Some(saved_cursors);
 
-        // Step 3: Best-effort hardware backlight dim to 0% (snapshot all layers before dimming
+        // Step 4: Best-effort hardware backlight dim to 0% (snapshot all layers before dimming
         // so DDC/CI never snapshots a 0% value already written by \\.\LCD).
         let saved = dim_all_displays();
         self.saved_brightness = Some(saved);
 
-        // Step 4: Hook local physical keyboard/mouse (leaving Ctrl+P escape hatch active).
-        // Best-effort so Screen Off still works even if a restricted desktop blocks hooks.
-        match Self::hook_local_input_with_retry() {
-            Ok(()) => {
-                self.input_hooked = true;
-            }
-            Err(e) => {
-                log::warn!("Screen off mode: failed to hook local input: {}", e);
-                self.input_hooked = false;
+        // Step 5: Hook local physical keyboard/mouse (leaving Ctrl+P escape hatch active)
+        // if not already hooked by win_topmost_window.
+        if !self.input_hooked {
+            match Self::hook_local_input_with_retry() {
+                Ok(()) => {
+                    self.input_hooked = true;
+                }
+                Err(e) => {
+                    log::warn!("Screen off mode: failed to hook local input: {}", e);
+                    self.input_hooked = false;
+                }
             }
         }
 
@@ -315,15 +354,21 @@ impl PrivacyMode for PrivacyModeImpl {
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
 
-        // Always unhook local input first so the user regains physical control immediately.
-        if self.input_hooked {
-            allow_err!(super::win_input::unhook());
+        // Restore physical Windows cursors first while screen is turning back on.
+        if let Some(saved_cursors) = self.saved_cursors.take() {
+            restore_system_cursors(saved_cursors);
+        }
+
+        // Hide and tear down ZBID_UIACCESS topmost broker (also unhooks win_input).
+        if let Some(mut broker) = self.topmost_broker.take() {
+            allow_err!(broker.turn_off_privacy(INVALID_PRIVACY_MODE_CONN_ID, None));
             self.input_hooked = false;
         }
 
-        // Restore physical Windows cursors before closing the overlay.
-        if let Some(saved_cursors) = self.saved_cursors.take() {
-            restore_system_cursors(saved_cursors);
+        // Always unhook local input if still hooked (fallback path).
+        if self.input_hooked {
+            allow_err!(super::win_input::unhook());
+            self.input_hooked = false;
         }
 
         // Close the pure-black overlay window (also restores MagShowSystemCursor on its GUI thread).
@@ -1323,14 +1368,15 @@ fn dim_all_displays() -> SavedBrightnessState {
         log::debug!("Screen off: dimmed {} monitor(s) via DDC/CI", ddc_dimmed);
     }
 
-    // Phase 4: WMI fallback when \\.\LCD couldn't be opened (e.g. non-elevated portable mode).
-    if !lcd_dimmed && ddc_dimmed == 0 {
+    // Phase 4: WMI fallback whenever \\.\LCD couldn't be opened/dimmed (e.g. non-elevated
+    // portable mode or AIO internal panels where DDC/CI contrast alone didn't dim backlight).
+    if !lcd_dimmed {
         if let Some(orig_wmi) = wmi_query_and_dim_brightness() {
             saved.wmi_brightness = Some(orig_wmi);
-            log::debug!("Screen off: dimmed backlight via WMI (saved {})", orig_wmi);
-        } else {
-            log::debug!(
-                "Screen off: hardware backlight API unavailable; relying on pure-black overlay"
+            log::info!("Screen off: dimmed backlight via WMI (saved {})", orig_wmi);
+        } else if ddc_dimmed == 0 {
+            log::info!(
+                "Screen off: hardware backlight API unavailable; relying on pure-black curtain"
             );
         }
     }

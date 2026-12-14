@@ -18,7 +18,7 @@ use winapi::{
         libloaderapi::{GetModuleHandleA, GetProcAddress},
         memoryapi::{VirtualAllocEx, WriteProcessMemory},
         processthreadsapi::{
-            CreateProcessAsUserW, QueueUserAPC, ResumeThread, TerminateProcess,
+            CreateProcessAsUserW, CreateProcessW, QueueUserAPC, ResumeThread, TerminateProcess,
             PROCESS_INFORMATION, STARTUPINFOW,
         },
         winbase::{WTSGetActiveConsoleSessionId, CREATE_SUSPENDED, DETACHED_PROCESS},
@@ -236,7 +236,7 @@ impl PrivacyModeImpl {
                 .collect();
 
             let mut start_info = STARTUPINFOW {
-                cb: 0,
+                cb: size_of::<STARTUPINFOW>() as _,
                 lpReserved: NULL as _,
                 lpDesktop: NULL as _,
                 lpTitle: NULL as _,
@@ -264,24 +264,38 @@ impl PrivacyModeImpl {
 
             let session_id = WTSGetActiveConsoleSessionId();
             let token = get_user_token(session_id, true);
-            if token.is_null() {
-                bail!("Failed to get token of current user");
-            }
-
-            let create_res = CreateProcessAsUserW(
-                token,
-                app_utf16.as_ptr() as _,
-                cmd_utf16.as_mut_ptr() as _,
-                NULL as _,
-                NULL as _,
-                FALSE,
-                CREATE_SUSPENDED | DETACHED_PROCESS,
-                NULL,
-                NULL as _,
-                &mut start_info,
-                &mut proc_info,
-            );
-            CloseHandle(token);
+            let create_res = if !token.is_null() {
+                let res = CreateProcessAsUserW(
+                    token,
+                    app_utf16.as_ptr() as _,
+                    cmd_utf16.as_mut_ptr() as _,
+                    NULL as _,
+                    NULL as _,
+                    FALSE,
+                    CREATE_SUSPENDED | DETACHED_PROCESS,
+                    NULL,
+                    NULL as _,
+                    &mut start_info,
+                    &mut proc_info,
+                );
+                CloseHandle(token);
+                res
+            } else {
+                // Portable / non-SYSTEM fallback: launch the Microsoft-signed broker
+                // under the current interactive user token so ZBID_UIACCESS works too.
+                CreateProcessW(
+                    app_utf16.as_ptr() as _,
+                    cmd_utf16.as_mut_ptr() as _,
+                    NULL as _,
+                    NULL as _,
+                    FALSE,
+                    CREATE_SUSPENDED | DETACHED_PROCESS,
+                    NULL,
+                    NULL as _,
+                    &mut start_info,
+                    &mut proc_info,
+                )
+            };
             if 0 == create_res {
                 bail!(
                     "Failed to create privacy window process {}, error {}",
