@@ -281,7 +281,7 @@ impl PrivacyMode for PrivacyModeImpl {
         // Step 1: Primary ZBID_UIACCESS blackout curtain (via RuntimeBroker_rustdesk.exe +
         // WindowInjection.dll) so Windows 10/11 Taskbar, Start Menu, Search, Action Center,
         // and Alt+Tab are 100% covered while staying excluded from remote capture.
-        let mut broker = super::win_topmost_window::PrivacyModeImpl::new(&self.impl_key);
+        let mut broker = super::win_topmost_window::PrivacyModeImpl::new_blackout(&self.impl_key);
         match broker.turn_on_privacy(conn_id) {
             Ok(true) => {
                 self.topmost_broker = Some(broker);

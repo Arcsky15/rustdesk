@@ -44,10 +44,57 @@ jobs:
       - name: Download the source code
         run: |
           git clone https://github.com/rustdesk-org/RustDeskTempTopMostWindow RustDeskTempTopMostWindow
+          cd RustDeskTempTopMostWindow && git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+
+      - name: Patch WindowInjection for pure-black Screen Off mode
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+
+          path = Path("RustDeskTempTopMostWindow/WindowInjection/dllmain.cpp")
+          src = path.read_text(encoding="utf-8").replace("\r\n", "\n")
+
+          replacements = [
+              (
+                  "constexpr UINT WM_RUSTDESK_HIDE_WINDOWS = WM_APP + 4;",
+                  "constexpr UINT WM_RUSTDESK_HIDE_WINDOWS = WM_APP + 4;\nconstexpr UINT WM_RUSTDESK_SHOW_BLACKOUT = WM_APP + 5;",
+              ),
+              (
+                  "bool g_privacy_windows_visible = false;",
+                  "bool g_privacy_windows_visible = false;\nbool g_blackout_mode = false;",
+              ),
+              (
+                  "\tcase WM_RUSTDESK_REFRESH_WINDOWS:\n\tcase WM_RUSTDESK_SHOW_WINDOWS:\n\tcase WM_RUSTDESK_HIDE_WINDOWS:\n\t\t(void)HandlePrivacyThreadMessage(message);\n\t\tbreak;",
+                  "\tcase WM_RUSTDESK_REFRESH_WINDOWS:\n\tcase WM_RUSTDESK_SHOW_WINDOWS:\n\tcase WM_RUSTDESK_HIDE_WINDOWS:\n\tcase WM_RUSTDESK_SHOW_BLACKOUT:\n\t\t(void)HandlePrivacyThreadMessage(message);\n\t\tbreak;",
+              ),
+              (
+                  "\tcase WM_PAINT:\n\t\t{\n\t\t\t// paint a pretty picture\n\t\t\tPAINTSTRUCT ps;\n\t\t\tHDC hdc = BeginPaint(hwnd, &ps);\n\t\t\tif (hdc)\n\t\t\t{\n\t\t\t\t// OnPaintGdi(hwnd, hdc);\n\t\t\t\tOnPaintGdiPlus(hwnd, hdc);\n\t\t\t\tEndPaint(hwnd, &ps);\n\t\t\t}\n\t\t}\n\t\tbreak;",
+                  "\tcase WM_ERASEBKGND:\n\t\tif (g_blackout_mode)\n\t\t{\n\t\t\tRECT rc;\n\t\t\tif (GetClientRect(hwnd, &rc))\n\t\t\t{\n\t\t\t\tFillRect(reinterpret_cast<HDC>(wParam), &rc, (HBRUSH)GetStockObject(BLACK_BRUSH));\n\t\t\t}\n\t\t\treturn 1;\n\t\t}\n\t\tbreak;\n\n\tcase WM_PAINT:\n\t\t{\n\t\t\t// paint a pretty picture (or pure black in Screen Off mode)\n\t\t\tPAINTSTRUCT ps;\n\t\t\tHDC hdc = BeginPaint(hwnd, &ps);\n\t\t\tif (hdc)\n\t\t\t{\n\t\t\t\tif (g_blackout_mode)\n\t\t\t\t{\n\t\t\t\t\tFillRect(hdc, &ps.rcPaint, (HBRUSH)GetStockObject(BLACK_BRUSH));\n\t\t\t\t}\n\t\t\t\telse\n\t\t\t\t{\n\t\t\t\t\t// OnPaintGdi(hwnd, hdc);\n\t\t\t\t\tOnPaintGdiPlus(hwnd, hdc);\n\t\t\t\t}\n\t\t\t\tEndPaint(hwnd, &ps);\n\t\t\t}\n\t\t}\n\t\tbreak;",
+              ),
+              (
+                  "\t\tShowWindow(hwnd, visible ? SW_SHOW : SW_HIDE);",
+                  "\t\tShowWindow(hwnd, visible ? (g_blackout_mode ? SW_SHOWNOACTIVATE : SW_SHOW) : SW_HIDE);",
+              ),
+              (
+                  "\tcase WM_RUSTDESK_SHOW_WINDOWS:\n\t\tSetPrivacyWindowsVisible(true);\n\t\treturn true;",
+                  "\tcase WM_RUSTDESK_SHOW_WINDOWS:\n\t\tg_blackout_mode = false;\n\t\tfor (auto h : g_hwnds) { InvalidateRect(h, nullptr, TRUE); }\n\t\tSetPrivacyWindowsVisible(true);\n\t\treturn true;\n\tcase WM_RUSTDESK_SHOW_BLACKOUT:\n\t\tg_blackout_mode = true;\n\t\tfor (auto h : g_hwnds) { InvalidateRect(h, nullptr, TRUE); }\n\t\tSetPrivacyWindowsVisible(true);\n\t\treturn true;",
+              ),
+          ]
+
+          out = src
+          for i, (old, new) in enumerate(replacements, 1):
+              count = out.count(old)
+              assert count == 1, f"Replacement #{i} expected 1 match, got {count}"
+              out = out.replace(old, new, 1)
+
+          path.write_text(out.replace("\n", "\r\n"), encoding="utf-8")
+          print("Patched WindowInjection/dllmain.cpp for pure-black Screen Off mode")
+          '@ | python -
 
       - name: Build the project
         run: |
-          cd RustDeskTempTopMostWindow && git checkout ecd8d6a139eee76845ea66423fb739af450fda90
+          cd RustDeskTempTopMostWindow
           msbuild ${{ env.project_path }} -p:Configuration=${{ inputs.configuration }} -p:Platform=${{ inputs.platform }} /p:TargetVersion=${{ inputs.target_version }}
 
       - name: Archive build artifacts

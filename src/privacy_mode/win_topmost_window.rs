@@ -39,6 +39,7 @@ const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
 const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
 const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
+const WM_RUSTDESK_SHOW_BLACKOUT: u32 = WM_APP + 5;
 
 struct WindowHandlers {
     hthread: u64,
@@ -76,6 +77,7 @@ pub struct PrivacyModeImpl {
     conn_id: i32,
     handlers: WindowHandlers,
     hwnd: u64,
+    blackout: bool,
 }
 
 impl PrivacyMode for PrivacyModeImpl {
@@ -131,7 +133,7 @@ impl PrivacyMode for PrivacyModeImpl {
         self.check_off_conn_id(conn_id)?;
         super::win_input::unhook()?;
         let hwnds = find_privacy_hwnds()?;
-        let hide_result = set_privacy_windows_visible(&hwnds, false);
+        let hide_result = set_privacy_windows_visible(&hwnds, false, self.blackout);
         if hide_result.is_err() {
             self.stop();
         }
@@ -180,6 +182,14 @@ impl PrivacyModeImpl {
                 hprocess: 0,
             },
             hwnd: 0,
+            blackout: false,
+        }
+    }
+
+    pub fn new_blackout(impl_key: &str) -> Self {
+        Self {
+            blackout: true,
+            ..Self::new(impl_key)
         }
     }
 
@@ -352,13 +362,13 @@ impl PrivacyModeImpl {
         if hook_input {
             super::win_input::hook()?;
         }
-        match set_privacy_windows_visible(&hwnds, true) {
+        match set_privacy_windows_visible(&hwnds, true, self.blackout) {
             Ok(_) => {
                 let visible_hwnds =
                     match wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
                         Ok(hwnds) => hwnds,
                         Err(e) => {
-                            allow_err!(set_privacy_windows_visible(&hwnds, false));
+                            allow_err!(set_privacy_windows_visible(&hwnds, false, self.blackout));
                             if hook_input {
                                 allow_err!(super::win_input::unhook());
                             }
@@ -366,7 +376,7 @@ impl PrivacyModeImpl {
                         }
                     };
                 let Some(hwnd) = visible_hwnds.first() else {
-                    allow_err!(set_privacy_windows_visible(&hwnds, false));
+                    allow_err!(set_privacy_windows_visible(&hwnds, false, self.blackout));
                     if hook_input {
                         allow_err!(super::win_input::unhook());
                     }
@@ -377,7 +387,7 @@ impl PrivacyModeImpl {
                 Ok(())
             }
             Err(e) => {
-                allow_err!(set_privacy_windows_visible(&hwnds, false));
+                allow_err!(set_privacy_windows_visible(&hwnds, false, self.blackout));
                 if hook_input {
                     allow_err!(super::win_input::unhook());
                 }
@@ -536,12 +546,16 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
         .collect()
 }
 
-fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> {
+fn set_privacy_windows_visible(hwnds: &[HWND], show: bool, blackout: bool) -> ResultType<usize> {
     if hwnds.is_empty() {
         return Ok(0);
     };
     let message = if show {
-        WM_RUSTDESK_SHOW_WINDOWS
+        if blackout {
+            WM_RUSTDESK_SHOW_BLACKOUT
+        } else {
+            WM_RUSTDESK_SHOW_WINDOWS
+        }
     } else {
         WM_RUSTDESK_HIDE_WINDOWS
     };
