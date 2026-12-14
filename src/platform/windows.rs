@@ -200,6 +200,9 @@ pub fn clip_cursor(rect: Option<(i32, i32, i32, i32)>) -> bool {
 pub fn reset_input_cache() {}
 
 pub fn get_cursor() -> ResultType<Option<u64>> {
+    if crate::privacy_mode::win_screen_off::is_system_cursor_blanked() {
+        return Ok(None);
+    }
     unsafe {
         #[allow(invalid_value)]
         let mut ci: CURSORINFO = mem::MaybeUninit::uninit().assume_init();

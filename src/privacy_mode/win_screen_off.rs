@@ -6,9 +6,13 @@ use std::{
     io::Error,
     mem::{size_of, zeroed},
     os::windows::{ffi::OsStrExt, process::CommandExt},
+    path::PathBuf,
     process::Command,
     ptr::{null, null_mut},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -16,7 +20,7 @@ use winapi::{
     shared::{
         minwindef::{BOOL, DWORD, FALSE, HINSTANCE, HMODULE, LPARAM, LRESULT, TRUE, UINT, WPARAM},
         ntdef::{HANDLE, NULL},
-        windef::{HBRUSH, HDC, HMONITOR, HWND, POINT, RECT},
+        windef::{HBRUSH, HCURSOR, HDC, HICON, HMONITOR, HWND, POINT, RECT},
         winerror::ERROR_CLASS_ALREADY_EXISTS,
     },
     um::{
@@ -32,16 +36,19 @@ use winapi::{
         wingdi::{GetStockObject, BLACK_BRUSH},
         winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE, GENERIC_READ, GENERIC_WRITE},
         winuser::{
-            BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EndPaint,
-            EnumDisplayMonitors, FillRect, GetClientRect, GetMessageW, GetSystemMetrics, KillTimer,
-            PostMessageW, PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetTimer,
-            SetWindowPos, ShowWindow, TranslateMessage, UpdateWindow, CS_HREDRAW, CS_VREDRAW,
-            HTTRANSPARENT, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, PAINTSTRUCT, SM_CXSCREEN,
-            SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_SHOWWINDOW,
-            SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_ERASEBKGND,
-            WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-            WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+            BeginPaint, CopyIcon, CreateCursor, CreateWindowExW, DefWindowProcW, DestroyCursor,
+            DestroyWindow, DispatchMessageW, EndPaint, EnumDisplayMonitors, FillRect,
+            GetClientRect, GetMessageW, GetSystemMetrics, KillTimer, LoadImageW, PostMessageW,
+            PostQuitMessage, RegisterClassExW, SetLayeredWindowAttributes, SetSystemCursor,
+            SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+            UpdateWindow, CS_HREDRAW, CS_VREDRAW, HTTRANSPARENT, HWND_TOPMOST, IMAGE_CURSOR,
+            LR_DEFAULTSIZE, LR_SHARED, LWA_ALPHA, MA_NOACTIVATE, MSG, PAINTSTRUCT, SM_CXCURSOR,
+            SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYCURSOR, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SWP_NOACTIVATE,
+            SWP_NOOWNERZORDER, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE, WM_APP, WM_DESTROY,
+            WM_DISPLAYCHANGE, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_NCHITTEST, WM_PAINT, WM_TIMER,
+            WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            WS_EX_TRANSPARENT, WS_POPUP,
         },
     },
 };
@@ -70,6 +77,38 @@ const TIMER_KEEP_TOPMOST_MS: UINT = 1_000;
 
 const PHYSICAL_MONITOR_DESCRIPTION_SIZE: usize = 128;
 
+// Standard Windows OCR_* system cursor resource IDs.
+const SYSTEM_CURSOR_IDS: &[DWORD] = &[
+    32512, // OCR_NORMAL
+    32513, // OCR_IBEAM
+    32514, // OCR_WAIT
+    32515, // OCR_CROSS
+    32516, // OCR_UP
+    32642, // OCR_SIZENWSE
+    32643, // OCR_SIZENESW
+    32644, // OCR_SIZEWE
+    32645, // OCR_SIZENS
+    32646, // OCR_SIZEALL
+    32648, // OCR_NO
+    32649, // OCR_HAND
+    32650, // OCR_APPSTARTING
+    32651, // OCR_HELP
+    32671, // OCR_PIN
+    32672, // OCR_PERSON
+];
+
+const CURSOR_LOCK_FILE_NAME: &str = "rustdesk_screen_off_cursor.lock";
+
+static SYSTEM_CURSOR_BLANKED: AtomicBool = AtomicBool::new(false);
+
+/// Returns true while Screen Off has temporarily replaced Windows system cursors
+/// with transparent cursors so remote cursor capture does not send a blank cursor
+/// to the controlling peer.
+#[inline]
+pub(crate) fn is_system_cursor_blanked() -> bool {
+    SYSTEM_CURSOR_BLANKED.load(Ordering::SeqCst)
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct DisplayBrightness {
@@ -86,6 +125,9 @@ struct PhysicalMonitor {
 }
 
 type SetWindowDisplayAffinityFn = unsafe extern "system" fn(HWND, DWORD) -> BOOL;
+type MagInitializeFn = unsafe extern "system" fn() -> BOOL;
+type MagUninitializeFn = unsafe extern "system" fn() -> BOOL;
+type MagShowSystemCursorFn = unsafe extern "system" fn(BOOL) -> BOOL;
 type GetNumberOfPhysicalMonitorsFromHmonitorFn =
     unsafe extern "system" fn(HMONITOR, *mut DWORD) -> BOOL;
 type GetPhysicalMonitorsFromHmonitorFn =
@@ -113,6 +155,12 @@ struct SavedBrightnessState {
     lcd: Option<DisplayBrightness>,
     ddc_monitors: Vec<SavedDdcMonitor>,
     wmi_brightness: Option<u8>,
+}
+
+#[derive(Default, Debug)]
+struct SavedSystemCursors {
+    handles: Vec<(DWORD, usize)>,
+    replaced_count: usize,
 }
 
 struct OverlayHandle {
@@ -149,16 +197,19 @@ pub struct PrivacyModeImpl {
     impl_key: String,
     conn_id: i32,
     overlay: Option<OverlayHandle>,
+    saved_cursors: Option<SavedSystemCursors>,
     saved_brightness: Option<SavedBrightnessState>,
     input_hooked: bool,
 }
 
 impl PrivacyModeImpl {
     pub fn new(impl_key: &str) -> Self {
+        recover_stale_cursors_if_needed();
         Self {
             impl_key: impl_key.to_owned(),
             conn_id: INVALID_PRIVACY_MODE_CONN_ID,
             overlay: None,
+            saved_cursors: None,
             saved_brightness: None,
             input_hooked: false,
         }
@@ -191,6 +242,7 @@ impl Drop for PrivacyModeImpl {
     fn drop(&mut self) {
         if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID
             || self.overlay.is_some()
+            || self.saved_cursors.is_some()
             || self.saved_brightness.is_some()
             || self.input_hooked
         {
@@ -205,6 +257,7 @@ impl PrivacyMode for PrivacyModeImpl {
     }
 
     fn init(&self) -> ResultType<()> {
+        recover_stale_cursors_if_needed();
         Ok(())
     }
 
@@ -223,16 +276,22 @@ impl PrivacyMode for PrivacyModeImpl {
         }
 
         // Step 1: Create and verify the pure-black capture-excluded overlay BEFORE touching
-        // backlight or input hooks. If WDA_EXCLUDEFROMCAPTURE fails, abort cleanly.
+        // cursors, backlight, or input hooks. If WDA_EXCLUDEFROMCAPTURE fails, abort cleanly.
+        // The overlay GUI thread also enables MagShowSystemCursor(FALSE) while alive.
         let overlay = start_overlay_window()?;
         self.overlay = Some(overlay);
 
-        // Step 2: Best-effort hardware backlight dim to 0% (snapshot all layers before dimming
+        // Step 2: Blank Windows system cursors on the physical screen while keeping the remote
+        // controller's cursor visible (get_cursor() skips blanked cursors).
+        let saved_cursors = blank_system_cursors();
+        self.saved_cursors = Some(saved_cursors);
+
+        // Step 3: Best-effort hardware backlight dim to 0% (snapshot all layers before dimming
         // so DDC/CI never snapshots a 0% value already written by \\.\LCD).
         let saved = dim_all_displays();
         self.saved_brightness = Some(saved);
 
-        // Step 3: Hook local physical keyboard/mouse (leaving Ctrl+P escape hatch active).
+        // Step 4: Hook local physical keyboard/mouse (leaving Ctrl+P escape hatch active).
         // Best-effort so Screen Off still works even if a restricted desktop blocks hooks.
         match Self::hook_local_input_with_retry() {
             Ok(()) => {
@@ -262,7 +321,12 @@ impl PrivacyMode for PrivacyModeImpl {
             self.input_hooked = false;
         }
 
-        // Close the pure-black overlay window.
+        // Restore physical Windows cursors before closing the overlay.
+        if let Some(saved_cursors) = self.saved_cursors.take() {
+            restore_system_cursors(saved_cursors);
+        }
+
+        // Close the pure-black overlay window (also restores MagShowSystemCursor on its GUI thread).
         if let Some(mut overlay) = self.overlay.take() {
             overlay.close();
         }
@@ -499,6 +563,10 @@ fn start_overlay_window() -> ResultType<OverlayHandle> {
             );
             let _ = SetTimer(hwnd, TIMER_KEEP_TOPMOST, TIMER_KEEP_TOPMOST_MS, None);
 
+            // Suppress DWM system/custom cursor rendering on the physical display while
+            // this GUI thread stays alive; automatically restored on thread exit or crash.
+            let _mag_cursor_guard = MagCursorGuard::hide_system_cursor();
+
             if tx.send(Ok(hwnd as usize)).is_err() {
                 let _ = KillTimer(hwnd, TIMER_KEEP_TOPMOST);
                 let _ = DestroyWindow(hwnd);
@@ -532,6 +600,209 @@ fn start_overlay_window() -> ResultType<OverlayHandle> {
             bail!("Timed out waiting for screen off overlay window: {}", e)
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Physical Cursor Hiding (DWM MagShowSystemCursor + SetSystemCursor transparent)
+// ---------------------------------------------------------------------------
+
+struct MagCursorGuard {
+    module: HMODULE,
+    uninit: MagUninitializeFn,
+    show_cursor: MagShowSystemCursorFn,
+    hidden: bool,
+}
+
+impl MagCursorGuard {
+    unsafe fn hide_system_cursor() -> Option<Self> {
+        let mut module = LoadLibraryExA(
+            b"magnification.dll\0".as_ptr() as _,
+            null_mut(),
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        );
+        if module.is_null() {
+            module = LoadLibraryA(b"magnification.dll\0".as_ptr() as _);
+        }
+        if module.is_null() {
+            return None;
+        }
+
+        let p_init = GetProcAddress(module, b"MagInitialize\0".as_ptr() as _);
+        let p_uninit = GetProcAddress(module, b"MagUninitialize\0".as_ptr() as _);
+        let p_show = GetProcAddress(module, b"MagShowSystemCursor\0".as_ptr() as _);
+        if p_init.is_null() || p_uninit.is_null() || p_show.is_null() {
+            FreeLibrary(module);
+            return None;
+        }
+
+        let mag_init: MagInitializeFn = std::mem::transmute(p_init);
+        let mag_uninit: MagUninitializeFn = std::mem::transmute(p_uninit);
+        let mag_show: MagShowSystemCursorFn = std::mem::transmute(p_show);
+
+        if mag_init() == FALSE {
+            FreeLibrary(module);
+            return None;
+        }
+
+        let hidden = mag_show(FALSE) != FALSE;
+        if !hidden {
+            let _ = mag_uninit();
+            FreeLibrary(module);
+            return None;
+        }
+
+        log::debug!("Screen off: hid physical cursor via MagShowSystemCursor(FALSE)");
+        Some(Self {
+            module,
+            uninit: mag_uninit,
+            show_cursor: mag_show,
+            hidden,
+        })
+    }
+}
+
+impl Drop for MagCursorGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.hidden {
+                let _ = (self.show_cursor)(TRUE);
+                self.hidden = false;
+            }
+            let _ = (self.uninit)();
+            if !self.module.is_null() {
+                FreeLibrary(self.module);
+                self.module = null_mut();
+            }
+        }
+    }
+}
+
+fn cursor_lock_file_path() -> PathBuf {
+    std::env::temp_dir().join(CURSOR_LOCK_FILE_NAME)
+}
+
+fn recover_stale_cursors_if_needed() {
+    if is_system_cursor_blanked() {
+        return;
+    }
+    let path = cursor_lock_file_path();
+    if path.exists() {
+        log::warn!("Screen off: detected stale cursor lock file, restoring Windows cursors");
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0);
+        }
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn create_transparent_cursor(hinstance: HINSTANCE) -> HCURSOR {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXCURSOR).max(32);
+        let h = GetSystemMetrics(SM_CYCURSOR).max(32);
+        // Monochrome cursor masks must be WORD-aligned per scanline.
+        let row_bytes = ((w as usize + 15) / 16) * 2;
+        let byte_len = row_bytes * (h as usize);
+        let and_mask = vec![0xFFu8; byte_len];
+        let xor_mask = vec![0x00u8; byte_len];
+        CreateCursor(
+            hinstance,
+            0,
+            0,
+            w,
+            h,
+            and_mask.as_ptr() as _,
+            xor_mask.as_ptr() as _,
+        )
+    }
+}
+
+fn blank_system_cursors() -> SavedSystemCursors {
+    let mut saved = SavedSystemCursors::default();
+
+    // Mark blanked BEFORE mutating any cursor so get_cursor() never forwards a blank cursor
+    // bitmap to the remote controller.
+    SYSTEM_CURSOR_BLANKED.store(true, Ordering::SeqCst);
+    let _ = std::fs::write(cursor_lock_file_path(), b"1");
+
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(null());
+        for &id in SYSTEM_CURSOR_IDS {
+            let orig = LoadImageW(
+                null_mut(),
+                id as usize as *const u16,
+                IMAGE_CURSOR,
+                0,
+                0,
+                LR_SHARED | LR_DEFAULTSIZE,
+            );
+            // Skip newer optional cursor IDs (OCR_PIN/OCR_PERSON) if absent on older Windows 10.
+            if orig.is_null() && id >= 32671 {
+                continue;
+            }
+            let copy = if !orig.is_null() {
+                CopyIcon(orig as HICON) as HCURSOR
+            } else {
+                null_mut()
+            };
+
+            let blank = create_transparent_cursor(hinstance);
+            if blank.is_null() {
+                if !copy.is_null() {
+                    let _ = DestroyCursor(copy);
+                }
+                continue;
+            }
+
+            if SetSystemCursor(blank, id) != FALSE {
+                saved.replaced_count += 1;
+                if !copy.is_null() {
+                    saved.handles.push((id, copy as usize));
+                }
+            } else {
+                let _ = DestroyCursor(blank);
+                if !copy.is_null() {
+                    let _ = DestroyCursor(copy);
+                }
+            }
+        }
+    }
+
+    if saved.replaced_count == 0 {
+        let _ = std::fs::remove_file(cursor_lock_file_path());
+        SYSTEM_CURSOR_BLANKED.store(false, Ordering::SeqCst);
+        log::debug!("Screen off: SetSystemCursor did not replace any system cursor");
+    } else {
+        log::debug!(
+            "Screen off: blanked {} Windows system cursors (saved {} originals)",
+            saved.replaced_count,
+            saved.handles.len()
+        );
+    }
+
+    saved
+}
+
+fn restore_system_cursors(mut saved: SavedSystemCursors) {
+    let mut need_spi_fallback = saved.handles.len() < saved.replaced_count;
+    unsafe {
+        for (id, handle) in saved.handles.drain(..) {
+            let hcur = handle as HCURSOR;
+            if hcur.is_null() {
+                need_spi_fallback = true;
+                continue;
+            }
+            if SetSystemCursor(hcur, id) == FALSE {
+                let _ = DestroyCursor(hcur);
+                need_spi_fallback = true;
+            }
+        }
+        if need_spi_fallback {
+            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0);
+        }
+    }
+    let _ = std::fs::remove_file(cursor_lock_file_path());
+    SYSTEM_CURSOR_BLANKED.store(false, Ordering::SeqCst);
+    log::debug!("Screen off: restored Windows system cursors");
 }
 
 // ---------------------------------------------------------------------------
