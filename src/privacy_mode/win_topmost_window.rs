@@ -187,10 +187,9 @@ impl PrivacyModeImpl {
     }
 
     pub fn new_blackout(impl_key: &str) -> Self {
-        Self {
-            blackout: true,
-            ..Self::new(impl_key)
-        }
+        let mut this = Self::new(impl_key);
+        this.blackout = true;
+        this
     }
 
     #[inline]
